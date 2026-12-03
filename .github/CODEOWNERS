@@ -1,0 +1,8 @@
+* @wdeconinck
+
+# BEGIN org baseline: maintainers own .github/, .ci/ and CODEOWNERS
+/.github/ @mcocdawc @pmaciel @wdeconinck
+/.ci/ @mcocdawc @pmaciel @wdeconinck
+/CODEOWNERS @mcocdawc @pmaciel @wdeconinck
+/docs/CODEOWNERS @mcocdawc @pmaciel @wdeconinck
+# END org baseline

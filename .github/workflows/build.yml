@@ -118,11 +118,11 @@ jobs:
 
           - name: macos
             # Xcode compiler requires empty environment variables, so we pass null (~) here
-            os: macos-14
-            compiler: clang-15
+            os: macos-15
+            compiler: clang-17
             compiler_cc: ~
             compiler_cxx: ~
-            compiler_fc: gfortran-13
+            compiler_fc: gfortran-15
             caching: true
             coverage: false
             cmake_options: -DMPI_SLOTS=4
@@ -321,8 +321,24 @@ jobs:
         # Only add --oversubscribe arg for openmpi
         [ -z ${I_MPI_ROOT+x} ] && echo "ATLAS_RUN_MPI_ARGS=--oversubscribe" >> $GITHUB_ENV
 
+        # Stop Intel MPI from attempting an unsupported backend
+        if [ -n "${I_MPI_ROOT+x}" ]; then
+          echo "I_MPI_FABRICS=tcp" >> $GITHUB_ENV
+          echo "FI_PROVIDER=tcp"   >> $GITHUB_ENV
+        fi
+
         # Add mpirun to path for testing
         [ -z ${MPI_HOME+x} ] || echo "${MPI_HOME}/bin" >> $GITHUB_PATH
+
+        # Force UCX (and thus OpenMPI's UCX PML) onto TCP + shared-memory transports.
+        # The GitHub-hosted Azure runners intermittently expose a MANA (mana_0) RDMA/
+        # InfiniBand device on which UCX fails to create UD queue-pairs, causing
+        # MPI_Init to abort ("failed to create UD QP ... Operation not supported").
+        # These are single-node tests that never need RDMA, so restrict transports to
+        # loopback TCP + shared memory to make MPI startup deterministic.
+        echo "UCX_TLS=tcp,self,sm" >> $GITHUB_ENV
+        echo "UCX_NET_DEVICES=lo"  >> $GITHUB_ENV
+        echo "UCX_LOG_LEVEL=error" >> $GITHUB_ENV
 
     - name: Build & Test
       id: build-test

@@ -284,7 +284,6 @@ CellColumns::CellColumns(const Mesh& mesh, const eckit::Configuration& config):
     if (!nb_cells_) {
         nb_cells_ = mesh.cells().size();
     }
-    ATLAS_ASSERT(nb_cells_);
 
     if (mesh_.grid()) {
         grid_ = mesh_.grid();
@@ -328,6 +327,14 @@ Field CellColumns::createField(const eckit::Configuration& options) const {
 Field CellColumns::createField(const Field& other, const eckit::Configuration& config) const {
     return createField(option::name(other.name()) | option::datatype(other.datatype()) | option::levels(other.levels()) |
                        option::variables(other.variables()) | config);
+}
+
+Field CellColumns::mask() const {
+    if (!field_mask_) {
+        field_mask_ = createField(option::name("mask") | option::datatypeT<int>() | option::levels(0));
+        array::make_view<int, 1>(field_mask_).assign(1);
+    }
+    return field_mask_;
 }
 
 
@@ -481,7 +488,7 @@ void CellColumns::scatter(const FieldSet& global_fieldset, FieldSet& local_field
         }
 
         auto name = loc.name();
-        glb.metadata().broadcast(loc.metadata(), root);
+        glb.metadata().broadcast(loc.metadata(), root, mpi_comm());
         loc.metadata().set("global", false);
         if( !name.empty() ) {
             loc.metadata().set("name", name);

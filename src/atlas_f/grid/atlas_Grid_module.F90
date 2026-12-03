@@ -55,6 +55,7 @@ TYPE, extends(fckit_owned_object) :: atlas_Grid
 !------------------------------------------------------------------------------
 contains
   procedure :: name => atlas_Grid__name
+  procedure :: type => atlas_Grid__type
   procedure :: size => atlas_Grid__size
   procedure :: spec => atlas_Grid__spec
   procedure :: uid
@@ -96,6 +97,7 @@ END TYPE atlas_UnstructuredGrid
 
 interface atlas_UnstructuredGrid
   module procedure atlas_UnstructuredGrid__ctor_points
+  module procedure atlas_UnstructuredGrid__ctor_xy
   module procedure atlas_UnstructuredGrid__ctor_config
   module procedure atlas_UnstructuredGrid__ctor_cptr
 end interface
@@ -506,24 +508,23 @@ end subroutine
 
 function atlas_Grid__ctor_id(identifier) result(this)
   use fckit_c_interop_module, only: c_str
-  use atlas_grid_Structured_c_binding
+  use atlas_grid_Grid_c_binding
   type(atlas_Grid) :: this
   character(len=*), intent(in) :: identifier
-  call this%reset_c_ptr( atlas__grid__Structured(c_str(identifier)) )
+  call this%reset_c_ptr( atlas__grid__Grid(c_str(identifier)) )
   call this%return()
 end function
 
 function atlas_Grid__ctor_config(config) result(this)
-  use atlas_grid_Structured_c_binding
+  use atlas_grid_Grid_c_binding
   type(atlas_Grid) :: this
   type(atlas_Config), intent(in) :: config
-  call this%reset_c_ptr( atlas__grid__Structured__config(config%c_ptr()) )
+  call this%reset_c_ptr( atlas__grid__Grid__config(config%c_ptr()) )
   call this%return()
 end function
 
 function atlas_Grid__ctor_cptr(cptr) result(this)
   use fckit_c_interop_module, only: c_str
-  use atlas_grid_Structured_c_binding
   type(atlas_Grid) :: this
   type(c_ptr), intent(in) :: cptr
   call this%reset_c_ptr( cptr )
@@ -563,6 +564,28 @@ function atlas_UnstructuredGrid__ctor_points( xy ) result(this)
   shapef = shape(xy)
   stridesf = array_strides(xy)
   call this%reset_c_ptr( atlas__grid__Unstructured__points( xy1d, shapef, stridesf ) )
+  call this%return()
+end function
+
+function atlas_UnstructuredGrid__ctor_xy(x, y) result(this)
+  use, intrinsic :: iso_c_binding, only : c_double, c_size_t
+  use atlas_grid_unstructured_c_binding
+  type(atlas_UnstructuredGrid) :: this
+  real(c_double), intent(in) :: x(:)
+  real(c_double), intent(in) :: y(:)
+  integer(c_size_t) :: xstride
+  integer(c_size_t) :: ystride
+
+  integer(c_size_t) :: n
+  n = size(x, kind=c_size_t)
+  if (n /= size(y, kind=c_size_t)) then
+    error stop 'atlas_UnstructuredGrid(x,y): x and y must have the same size'
+  end if
+
+  xstride = 1_c_size_t
+  ystride = 1_c_size_t
+
+  call this%reset_c_ptr( atlas__grid__Unstructured__x_y(n, x, y, xstride, ystride) )
   call this%return()
 end function
 
@@ -763,6 +786,19 @@ function atlas_Grid__name(this) result(name)
   call atlas__grid__Grid__name(this%c_ptr(), name_c_str, size )
   name = c_ptr_to_string(name_c_str)
   call c_ptr_free(name_c_str)
+end function
+
+function atlas_Grid__type(this) result(type)
+  use atlas_grid_Grid_c_binding
+  use fckit_c_interop_module, only : c_ptr_to_string, c_ptr_free
+  use, intrinsic :: iso_c_binding, only : c_ptr
+  class(atlas_Grid), intent(in) :: this
+  character(len=:), allocatable :: type
+  type(c_ptr) :: type_c_str
+  integer :: size
+  call atlas__grid__Grid__type(this%c_ptr(), type_c_str, size )
+  type = c_ptr_to_string(type_c_str)
+  call c_ptr_free(type_c_str)
 end function
 
 function atlas_Grid__size(this) result(npts)

@@ -29,7 +29,7 @@ jobs:
   ci-approval:
     runs-on: ubuntu-latest
     permissions:
-      pull-requests: write
+      contents: read
     steps:
       - uses: ecmwf/ci-infrastructure/actions/require-ci-approval@main
 
@@ -122,7 +122,7 @@ jobs:
           client-id: ${{ vars.CI_READER_APP_CLIENT_ID }}
           private-key: ${{ secrets.CI_READER_APP_PRIVATE_KEY }}
           repositories: atlas,atlas-orca,ecbuild,eccodes,eccodes-python,eckit,fckit,fdb,findlibs,metkit,mir,multio,odc,stack-dependencies
-          permissions: contents:read actions:read
+          permissions: contents:read actions:read pull-requests:read
       - name: Pin the commits the upstream's CI resolved
         env:
           GH_TOKEN: ${{ steps.mint.outputs.token }}
@@ -322,6 +322,62 @@ jobs:
       resolved-ref: ${{ needs.resolve.outputs.atlas_orca-ref }}
     secrets: inherit
 
+  hermes_server:
+    name: hermes-server
+    needs: [ci-approval, context, label-gate, validate, resolve, mars_client_cpp]
+    runs-on: ubuntu-latest
+    steps:
+      - id: mint
+        uses: ecmwf/ci-infrastructure/actions/mint-token@main
+        with:
+          client-id: ${{ vars.CI_DISPATCHER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_DISPATCHER_APP_PRIVATE_KEY }}
+          repositories: hermes-server
+          permissions: actions:write
+      - name: Dispatch hermes-server (private consumer)
+        uses: ecmwf/ci-infrastructure/actions/dispatch-and-wait@main
+        with:
+          consumer-repo: ecmwf/hermes-server
+          ref: develop
+          from-repo: ${{ github.repository }}
+          from-sha: ${{ needs.context.outputs.head-sha }}
+          from-jobs: '["atlas/build"]'
+          branch: ${{ needs.context.outputs.head-branch }}
+          fallback-ref: develop
+          pin: ${{ needs.resolve.outputs.pins }}
+          token: ${{ steps.mint.outputs.token }}
+          artifact-names: ''
+          wait-for-run-conclusion: 'true'
+    if: ${{ needs['label-gate'].outputs.run == 'true' && (needs['label-gate'].outputs.depth == 'all' || needs['label-gate'].outputs.depth >= 3) && !contains(needs['label-gate'].outputs.quarantined, ',hermes-server,') }}
+
+  mars_client_cpp:
+    name: mars-client-cpp
+    needs: [ci-approval, context, label-gate, validate, resolve, mir]
+    runs-on: ubuntu-latest
+    steps:
+      - id: mint
+        uses: ecmwf/ci-infrastructure/actions/mint-token@main
+        with:
+          client-id: ${{ vars.CI_DISPATCHER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_DISPATCHER_APP_PRIVATE_KEY }}
+          repositories: mars-client-cpp
+          permissions: actions:write
+      - name: Dispatch mars-client-cpp (private consumer)
+        uses: ecmwf/ci-infrastructure/actions/dispatch-and-wait@main
+        with:
+          consumer-repo: ecmwf/mars-client-cpp
+          ref: develop
+          from-repo: ${{ github.repository }}
+          from-sha: ${{ needs.context.outputs.head-sha }}
+          from-jobs: '["atlas/build"]'
+          branch: ${{ needs.context.outputs.head-branch }}
+          fallback-ref: develop
+          pin: ${{ needs.resolve.outputs.pins }}
+          token: ${{ steps.mint.outputs.token }}
+          artifact-names: ''
+          wait-for-run-conclusion: 'true'
+    if: ${{ needs['label-gate'].outputs.run == 'true' && (needs['label-gate'].outputs.depth == 'all' || needs['label-gate'].outputs.depth >= 2) && !contains(needs['label-gate'].outputs.quarantined, ',mars-client-cpp,') }}
+
   mir:
     name: mir
     needs: [ci-approval, context, label-gate, validate, resolve, rebuild-producers]
@@ -351,7 +407,8 @@ jobs:
       - resolve
       - rebuild-producers
       - atlas_orca
-    if: ${{ (!cancelled() && !failure() && needs['validate'].result == 'success' && needs['resolve'].result == 'success' && needs['atlas_orca'].result == 'success') && needs['label-gate'].outputs.run == 'true' && (needs['label-gate'].outputs.depth == 'all' || needs['label-gate'].outputs.depth >= 2) && !contains(needs['label-gate'].outputs.quarantined, ',multio,') }}
+      - mir
+    if: ${{ (!cancelled() && !failure() && needs['validate'].result == 'success' && needs['resolve'].result == 'success' && needs['atlas_orca'].result == 'success' && needs['mir'].result == 'success') && needs['label-gate'].outputs.run == 'true' && (needs['label-gate'].outputs.depth == 'all' || needs['label-gate'].outputs.depth >= 2) && !contains(needs['label-gate'].outputs.quarantined, ',multio,') }}
     uses: ecmwf/multio/.github/workflows/cross-repo-trigger.yml@develop
     permissions:
       actions: read
@@ -367,8 +424,46 @@ jobs:
       resolved-ref: ${{ needs.resolve.outputs.multio-ref }}
     secrets: inherit
 
+  pgen:
+    name: pgen
+    needs: [ci-approval, context, label-gate, validate, resolve, mir]
+    runs-on: ubuntu-latest
+    steps:
+      - id: mint
+        uses: ecmwf/ci-infrastructure/actions/mint-token@main
+        with:
+          client-id: ${{ vars.CI_DISPATCHER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_DISPATCHER_APP_PRIVATE_KEY }}
+          repositories: pgen
+          permissions: actions:write
+      - name: Dispatch pgen (private consumer)
+        uses: ecmwf/ci-infrastructure/actions/dispatch-and-wait@main
+        with:
+          consumer-repo: ecmwf/pgen
+          ref: develop
+          from-repo: ${{ github.repository }}
+          from-sha: ${{ needs.context.outputs.head-sha }}
+          from-jobs: '["atlas/build"]'
+          branch: ${{ needs.context.outputs.head-branch }}
+          fallback-ref: develop
+          pin: ${{ needs.resolve.outputs.pins }}
+          token: ${{ steps.mint.outputs.token }}
+          artifact-names: ''
+          wait-for-run-conclusion: 'true'
+    if: ${{ needs['label-gate'].outputs.run == 'true' && (needs['label-gate'].outputs.depth == 'all' || needs['label-gate'].outputs.depth >= 2) && !contains(needs['label-gate'].outputs.quarantined, ',pgen,') }}
+
   report-result:
-    needs: [ci-approval, context, label-gate, validate, atlas_orca, mir, multio]
+    needs:
+      - ci-approval
+      - context
+      - label-gate
+      - validate
+      - atlas_orca
+      - hermes_server
+      - mars_client_cpp
+      - mir
+      - multio
+      - pgen
     if: ${{ (always() && needs.context.outputs.ci-conclusion == 'success') && needs['label-gate'].outputs.run == 'true' }}
     runs-on: ubuntu-latest
     permissions:
@@ -379,7 +474,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           state=success
-          for r in ${{ needs.validate.result }} ${{ needs.atlas_orca.result }} ${{ needs.mir.result }} ${{ needs.multio.result }}; do
+          for r in ${{ needs.validate.result }} ${{ needs.atlas_orca.result }} ${{ needs.hermes_server.result }} ${{ needs.mars_client_cpp.result }} ${{ needs.mir.result }} ${{ needs.multio.result }} ${{ needs.pgen.result }}; do
             if [ "$r" = failure ] || [ "$r" = cancelled ]; then
               state=failure
             fi

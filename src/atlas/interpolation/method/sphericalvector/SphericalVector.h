@@ -9,6 +9,7 @@
 
 #include <vector>
 
+#include "atlas/field/Field.h"
 #include "atlas/functionspace/FunctionSpace.h"
 #include "atlas/interpolation/method/Method.h"
 #include "atlas/interpolation/method/sphericalvector/Types.h"
@@ -16,6 +17,18 @@
 namespace atlas {
 namespace interpolation {
 namespace method {
+
+namespace detail {
+
+/// @brief A vector field, supplied either as a single packed field (with
+///        "type" metadata "vector") or as separate component fields (with
+///        "vector_component" metadata), ordered by component index.
+struct VectorFields {
+  std::vector<Field> fields{};
+  bool packed{false};
+};
+
+}  // namespace detail
 
 class SphericalVector : public Method {
  public:
@@ -54,19 +67,19 @@ class SphericalVector : public Method {
 
  private:
   template <typename MatMul>
-  static void interpolate_vector_field(const Field& sourceField,
-                                       Field& targetField,
-                                       const MatMul& matMul);
+  static void interpolate_vector(const detail::VectorFields& sourceFields,
+                                 detail::VectorFields& targetFields,
+                                 const MatMul& matMul);
 
-  template <typename Value, typename MatMul>
-  static void interpolate_vector_field(const Field& sourceField,
-                                       Field& targetField,
-                                       const MatMul& matMul);
+  void execute_vector(const detail::VectorFields& sourceFields,
+                      detail::VectorFields& targetFields) const;
+  void execute_adjoint_vector(detail::VectorFields& sourceFields,
+                              const detail::VectorFields& targetFields) const;
 
-  template <typename Value, int Rank, typename MatMul>
-  static void interpolate_vector_field(const Field& sourceField,
-                                       Field& targetField,
-                                       const MatMul& matMul);
+  /// @brief Signs applied to the complex weights for component (scalar
+  ///        halo-exchanged) source fields, or nullptr if none are needed.
+  const std::vector<detail::Real>* component_source_signs(
+      const detail::VectorFields& sourceFields) const;
 
   using Method::do_setup;
   void do_setup(const FunctionSpace& source,
@@ -84,6 +97,7 @@ class SphericalVector : public Method {
   detail::ComplexMatrix complexWeightsAdjoint_{};
   detail::RealMatrix realWeightsAdjoint_{};
   std::vector<detail::Index> adjointNonEmptyRows_{};
+  std::vector<detail::Real> sourcePoleHaloSigns_{};
   bool adjoint_;
 };
 

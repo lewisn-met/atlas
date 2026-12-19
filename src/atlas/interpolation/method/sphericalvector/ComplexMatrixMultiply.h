@@ -174,11 +174,12 @@ class ComplexMatrixMultiply {
     }
 
     // Multiple levels. Separate component target arrays can conflict in the
-    // cache when written together, so rows with several entries are
-    // accumulated in a per-thread buffer and each component is written once.
-    // Packed (interleaved) targets share cache lines and are updated directly,
-    // as are rows with one entry. The order of operations is the same on all
-    // paths.
+    // cache when written together, so rows with at least minBufferedEntries
+    // entries are accumulated in a per-thread buffer and each component is
+    // written once. Below that, copying the row into and out of the buffer
+    // costs more than it saves. Packed (interleaved) targets share cache lines
+    // and are always updated directly. The order of operations is the same on
+    // all paths.
     constexpr auto bufferRows =
         std::is_same_v<TargetView, array::ArrayView<Value, Rank>>;
     constexpr auto lineSize = idx_t{64 / sizeof(Value)};
@@ -192,7 +193,7 @@ class ComplexMatrixMultiply {
     forEachRow([&](int threadIndex) {
       auto* sums = buffers.data() + bufferSize * threadIndex;
       return [&, sums](Index rowIndex) {
-        if (!bufferRows || hasSingleEntry(rowIndex)) {
+        if (!bufferRows || hasFewerEntries(rowIndex, minBufferedEntries)) {
           if constexpr (InitialiseTarget) {
             for (auto& targetView : targetViews) {
               for (auto level = idx_t{0}; level < nLevels; ++level) {
@@ -286,14 +287,15 @@ class ComplexMatrixMultiply {
     }
   }
 
-  /// @brief Return true if a row has exactly one entry.
-  bool hasSingleEntry(Index rowIndex) const {
+  /// @brief Return true if a row has fewer than nEntries entries.
+  bool hasFewerEntries(Index rowIndex, int nEntries) const {
     auto rowIter = complexWeightsPtr_->rowIter(rowIndex);
-    if (!rowIter) {
-      return false;
+    for (auto entry = 0; entry < nEntries; ++entry, ++rowIter) {
+      if (!rowIter) {
+        return true;
+      }
     }
-    ++rowIter;
-    return !rowIter;
+    return false;
   }
 
   /// @brief Return the element of a rank 1 or rank 2 view at (index, level).
@@ -345,6 +347,11 @@ class ComplexMatrixMultiply {
     return std::make_pair(complexWeightsPtr_->rowIter(rowIndex),
                           realWeightsPtr_->rowIter(rowIndex));
   }
+
+  /// Minimum entries in a multi-level row for it to be accumulated in a
+  /// buffer. Chosen from benchmarks: TL rows (bilinear stencils) have at
+  /// least 4 entries; most adjoint rows for observation operators have fewer.
+  static constexpr int minBufferedEntries = 4;
 
   const ComplexMatrix* complexWeightsPtr_{};
   const RealMatrix* realWeightsPtr_{};

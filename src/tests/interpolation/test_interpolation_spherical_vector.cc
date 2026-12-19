@@ -5,8 +5,10 @@
  * which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
  */
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <utility>
 
 #include "atlas/array.h"
@@ -664,6 +666,126 @@ CASE("separate vector field components") {
 
   const auto dotProdRatio = targetDotTarget / sourceDotSourceAdjoint;
   EXPECT_APPROX_EQ(dotProdRatio, 1., tinyNum);
+}
+
+CASE("separate and packed vector fields give identical results (3d-field, 3-vector)") {
+  // The source halo includes rows beyond the poles, where the halo exchange of
+  // a packed vector field negates the horizontal components.
+  const auto& sourceFunctionSpace = FunctionSpaceFixtures::get("structured_columns");
+  const auto& targetFunctionSpace = FunctionSpaceFixtures::get("cubedsphere_mesh");
+  const auto interp = Interpolation(InterpSchemeFixtures::get("structured_linear_spherical"),
+                                    sourceFunctionSpace, targetFunctionSpace);
+
+  constexpr auto nLevels     = 3;
+  constexpr auto nComponents = 3;
+
+  const auto createPacked = [&](const FunctionSpace& functionSpace) {
+    return functionSpace.createField<double>(option::name("vector") | option::levels(nLevels) |
+                                             option::vector(nComponents));
+  };
+  const auto createComponents = [&](const FunctionSpace& functionSpace) {
+    auto fieldSet = FieldSet{};
+    for (auto component = 0; component < nComponents; ++component) {
+      fieldSet.add(functionSpace.createField<double>(option::name("component_" + std::to_string(component)) |
+                                                     option::levels(nLevels) |
+                                                     option::vector_component("vector", component)));
+    }
+    return fieldSet;
+  };
+  const auto countMismatches = [&](const Field& packed, const FieldSet& components) {
+    const auto packedView = array::make_view<double, 3>(packed);
+    auto nMismatches      = 0;
+    for (auto component = 0; component < nComponents; ++component) {
+      const auto componentView = array::make_view<double, 2>(components[component]);
+      for (auto idx = idx_t{0}; idx < componentView.shape(0); ++idx) {
+        for (auto level = idx_t{0}; level < nLevels; ++level) {
+          nMismatches += componentView(idx, level) != packedView(idx, level, component);
+        }
+      }
+    }
+    return nMismatches;
+  };
+
+  // Fill owned source points with identical packed and component values.
+  auto packedSource     = createPacked(sourceFunctionSpace);
+  auto componentsSource = createComponents(sourceFunctionSpace);
+  {
+    const auto lonLatView = array::make_view<double, 2>(sourceFunctionSpace.lonlat());
+    const auto ghostView  = array::make_view<int, 1>(sourceFunctionSpace.ghost());
+    auto packedView       = array::make_view<double, 3>(packedSource);
+    auto uView            = array::make_view<double, 2>(componentsSource[0]);
+    auto vView            = array::make_view<double, 2>(componentsSource[1]);
+    auto wView            = array::make_view<double, 2>(componentsSource[2]);
+    for (auto idx = idx_t{0}; idx < sourceFunctionSpace.size(); ++idx) {
+      const auto [u, v] = ghostView(idx) ? std::make_pair(0., 0.)
+                                         : vortexHorizontal(lonLatView(idx, 0), lonLatView(idx, 1));
+      const auto w      = ghostView(idx) ? 0. : vortexVertical(lonLatView(idx, 0), lonLatView(idx, 1));
+      for (auto level = idx_t{0}; level < nLevels; ++level) {
+        packedView(idx, level, 0) = uView(idx, level) = (level + 1) * u;
+        packedView(idx, level, 1) = vView(idx, level) = (level + 1) * v;
+        packedView(idx, level, 2) = wView(idx, level) = (level + 1) * w;
+      }
+    }
+  }
+
+  // Exchange the components as scalars first, as oops does. They are then
+  // clean, so the interpolation must account for the pole-halo frame reversal
+  // itself.
+  componentsSource.haloExchange();
+
+  auto packedTarget     = createPacked(targetFunctionSpace);
+  auto componentsTarget = createComponents(targetFunctionSpace);
+  interp.execute(packedSource, packedTarget);
+  interp.execute(componentsSource, componentsTarget);
+
+  // Guard against trivially matching all-zero output.
+  auto maxAbsTarget           = 0.;
+  const auto packedTargetView = array::make_view<double, 3>(packedTarget);
+  arrayForEachDim(std::make_integer_sequence<int, 3>{}, std::tie(packedTargetView),
+                  [&](const double& elem) { maxAbsTarget = std::max(maxAbsTarget, std::abs(elem)); });
+  EXPECT(maxAbsTarget > 0.);
+  EXPECT_EQUAL(countMismatches(packedTarget, componentsTarget), 0);
+
+  // Adjoint, using the tangent linear output as input.
+  auto packedSourceAdjoint     = createPacked(sourceFunctionSpace);
+  auto componentsSourceAdjoint = createComponents(sourceFunctionSpace);
+  array::make_view<double, 3>(packedSourceAdjoint).assign(0.);
+  for (auto component = 0; component < nComponents; ++component) {
+    array::make_view<double, 2>(componentsSourceAdjoint[component]).assign(0.);
+  }
+  interp.execute_adjoint(packedSourceAdjoint, packedTarget);
+  interp.execute_adjoint(componentsSourceAdjoint, componentsTarget);
+
+  EXPECT_EQUAL(countMismatches(packedSourceAdjoint, componentsSourceAdjoint), 0);
+
+  // Packed and component vectors may be mixed between source and target.
+  const auto asFieldSet = [](const Field& field) {
+    auto fieldSet = FieldSet{};
+    fieldSet.add(field);
+    return fieldSet;
+  };
+
+  auto mixedComponentsTarget = createComponents(targetFunctionSpace);
+  interp.execute(asFieldSet(packedSource), mixedComponentsTarget);
+  EXPECT_EQUAL(countMismatches(packedTarget, mixedComponentsTarget), 0);
+
+  auto mixedPackedTarget    = createPacked(targetFunctionSpace);
+  auto mixedPackedTargetSet = asFieldSet(mixedPackedTarget);
+  interp.execute(componentsSource, mixedPackedTargetSet);
+  EXPECT_EQUAL(countMismatches(mixedPackedTarget, componentsTarget), 0);
+
+  auto mixedComponentsSourceAdjoint = createComponents(sourceFunctionSpace);
+  for (auto component = 0; component < nComponents; ++component) {
+    array::make_view<double, 2>(mixedComponentsSourceAdjoint[component]).assign(0.);
+  }
+  interp.execute_adjoint(mixedComponentsSourceAdjoint, asFieldSet(packedTarget));
+  EXPECT_EQUAL(countMismatches(packedSourceAdjoint, mixedComponentsSourceAdjoint), 0);
+
+  auto mixedPackedSourceAdjoint = createPacked(sourceFunctionSpace);
+  array::make_view<double, 3>(mixedPackedSourceAdjoint).assign(0.);
+  auto mixedPackedSourceAdjointSet = asFieldSet(mixedPackedSourceAdjoint);
+  interp.execute_adjoint(mixedPackedSourceAdjointSet, componentsTarget);
+  EXPECT_EQUAL(countMismatches(mixedPackedSourceAdjoint, componentsSourceAdjoint), 0);
 }
 
 }  // namespace test

@@ -5,14 +5,20 @@
  * which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
  */
 
+#include <array>
 #include <cmath>
-#include <variant>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "atlas/interpolation/method/sphericalvector/SphericalVector.h"
 
 #include "atlas/array/ArrayView.h"
+#include "atlas/array/Range.h"
 #include "atlas/field/Field.h"
 #include "atlas/field/FieldSet.h"
+#include "atlas/functionspace/StructuredColumns.h"
 #include "atlas/interpolation/Cache.h"
 #include "atlas/interpolation/Interpolation.h"
 #include "atlas/interpolation/method/MethodFactory.h"
@@ -23,7 +29,6 @@
 #include "atlas/runtime/Trace.h"
 #include "atlas/util/Constants.h"
 #include "atlas/util/Geometry.h"
-#include "atlas/util/PackVectorFields.h"
 #include "eckit/config/LocalConfiguration.h"
 
 namespace atlas {
@@ -32,7 +37,266 @@ namespace method {
 
 namespace {
 MethodBuilder<SphericalVector> __builder("spherical-vector");
+
+using detail::Index;
+using detail::Real;
+using detail::VectorFields;
+
+bool isPackedVector(const Field& field) {
+  return field.metadata().getString("type", "") == "vector";
 }
+
+// One entry of a field set as seen by the vector kernel: a single field
+// (scalar or packed vector), or the components of a vector field.
+struct FieldGroup {
+  VectorFields vector{};
+  bool isComponents{false};
+};
+
+// Groups fields tagged with "vector_component" metadata by vector field name,
+// ordered by component index. Other fields form single-field groups, marked
+// packed if they have "type" metadata "vector". Group order is the order of
+// first appearance in fieldSet, matching util::pack_vector_fields.
+std::vector<FieldGroup> groupFields(const FieldSet& fieldSet) {
+  auto groups = std::vector<FieldGroup>{};
+  auto groupIndices = std::map<std::string, std::size_t>{};
+  for (const auto& field : fieldSet) {
+    auto vectorFieldName = std::string{};
+    if (!field.metadata().get("vector_component.vector_field_name",
+                              vectorFieldName)) {
+      groups.push_back(FieldGroup{VectorFields{{field}, isPackedVector(field)},
+                                  false});
+      continue;
+    }
+    const auto [groupIter, inserted] =
+        groupIndices.try_emplace(vectorFieldName, groups.size());
+    if (inserted) {
+      groups.push_back(FieldGroup{VectorFields{}, true});
+    }
+    groups[groupIter->second].vector.fields.push_back(field);
+  }
+
+  for (auto& group : groups) {
+    if (!group.isComponents) {
+      continue;
+    }
+    auto& fields = group.vector.fields;
+    auto orderedFields = std::vector<Field>(fields.size());
+    for (const auto& field : fields) {
+      auto index = std::size_t{};
+      field.metadata().get("vector_component.index", index);
+      ATLAS_ASSERT(index < orderedFields.size() && !orderedFields[index],
+                   "Vector component indices must be unique and run from 0 "
+                   "to (number of components - 1).");
+      orderedFields[index] = field;
+    }
+    fields = std::move(orderedFields);
+  }
+  return groups;
+}
+
+// Pairs source and target groups positionally. A vector source may be paired
+// with packed or component targets in either combination; a single target
+// field paired with a vector source is treated as packed.
+template <typename SourceGroups, typename TargetGroups, typename VectorFunctor,
+          typename ScalarFunctor>
+void forEachGroupPair(SourceGroups& sourceGroups, TargetGroups& targetGroups,
+                      const VectorFunctor& vectorFunctor,
+                      const ScalarFunctor& scalarFunctor) {
+  ATLAS_ASSERT(sourceGroups.size() == targetGroups.size(),
+               "Source and target field sets must contain the same fields, "
+               "counting each vector as one field.");
+  for (std::size_t i = 0; i < sourceGroups.size(); ++i) {
+    auto& sourceGroup = sourceGroups[i];
+    auto& targetGroup = targetGroups[i];
+    const auto sourceIsVector =
+        sourceGroup.isComponents || sourceGroup.vector.packed;
+    if (!sourceIsVector) {
+      ATLAS_ASSERT(!targetGroup.isComponents,
+                   "Vector component target fields require vector source "
+                   "fields.");
+      scalarFunctor(sourceGroup.vector.fields.front(),
+                    targetGroup.vector.fields.front());
+      continue;
+    }
+    if (!targetGroup.isComponents) {
+      targetGroup.vector.packed = true;
+    }
+    vectorFunctor(sourceGroup.vector, targetGroup.vector);
+  }
+}
+
+std::size_t componentCount(const VectorFields& vectorFields) {
+  return vectorFields.packed
+             ? static_cast<std::size_t>(vectorFields.fields.front().variables())
+             : vectorFields.fields.size();
+}
+
+// Shape of each component: (horizontal[, level]).
+std::vector<idx_t> componentShape(const VectorFields& vectorFields) {
+  const auto& firstField = vectorFields.fields.front();
+  auto shape = std::vector<idx_t>(firstField.shape().begin(),
+                                  firstField.shape().end());
+  if (vectorFields.packed) {
+    ATLAS_ASSERT(vectorFields.fields.size() == 1);
+    ATLAS_ASSERT(shape.size() >= 2 && shape.back() == firstField.variables(),
+                 "Packed vector fields must have the vector dimension last.");
+    shape.pop_back();
+  } else {
+    for (const auto& field : vectorFields.fields) {
+      ATLAS_ASSERT(field.shape() == firstField.shape(),
+                   "Vector components must have identical shapes.");
+    }
+  }
+  return shape;
+}
+
+// Checks source and target describe compatible vectors for a matrix with
+// nRows rows (target points) and nCols columns (source points).
+void checkVectorFields(const VectorFields& sourceFields,
+                       const VectorFields& targetFields, Index nRows,
+                       Index nCols) {
+  const auto nComponents = componentCount(sourceFields);
+  ATLAS_ASSERT(nComponents == componentCount(targetFields),
+               "Source and target vectors have different numbers of "
+               "components.");
+  ATLAS_ASSERT(nComponents == 2 || nComponents == 3,
+               "Vector fields must have 2 or 3 components.");
+
+  const auto datatype = sourceFields.fields.front().datatype();
+  for (const auto* vectorFields : {&sourceFields, &targetFields}) {
+    for (const auto& field : vectorFields->fields) {
+      ATLAS_ASSERT(field.datatype() == datatype,
+                   "Source and target vector fields must have the same "
+                   "data type.");
+    }
+  }
+
+  const auto sourceShape = componentShape(sourceFields);
+  const auto targetShape = componentShape(targetFields);
+  ATLAS_ASSERT(sourceShape.size() == targetShape.size());
+  for (std::size_t dim = 1; dim < sourceShape.size(); ++dim) {
+    ATLAS_ASSERT(sourceShape[dim] == targetShape[dim],
+                 "Source and target vectors must have the same "
+                 "non-horizontal shape.");
+  }
+  ATLAS_ASSERT(targetShape.front() >= nRows);
+  ATLAS_ASSERT(sourceShape.front() >= nCols);
+}
+
+// Returns, for each of the first nPoints points of functionSpace, -1 if the
+// function space's halo exchange of "vector" fields negates the horizontal
+// components there, otherwise +1. Returns an empty vector if no point is
+// negated. This mirrors FixupHaloForVectors in StructuredColumns.cc: halo
+// rows beyond either pole have their local frame reversed.
+std::vector<Real> poleHaloSigns(const FunctionSpace& functionSpace,
+                                Index nPoints) {
+  auto signs = std::vector<Real>{};
+  const auto structuredColumns = functionspace::StructuredColumns(functionSpace);
+  if (!structuredColumns) {
+    return signs;
+  }
+  const auto ny = structuredColumns.grid().ny();
+  for (auto j = structuredColumns.j_begin_halo();
+       j < structuredColumns.j_end_halo(); ++j) {
+    if (j >= 0 && j < ny) {
+      continue;
+    }
+    for (auto i = structuredColumns.i_begin_halo(j);
+         i < structuredColumns.i_end_halo(j); ++i) {
+      const auto index = structuredColumns.index(i, j);
+      if (index < nPoints) {
+        if (signs.empty()) {
+          signs.assign(nPoints, Real{1});
+        }
+        signs[index] = Real{-1};
+      }
+    }
+  }
+  return signs;
+}
+
+template <typename ViewMaker, std::size_t... ComponentIndices>
+auto makeViewArray(const ViewMaker& makeView,
+                   std::index_sequence<ComponentIndices...>) {
+  return std::array{makeView(ComponentIndices)...};
+}
+
+template <std::size_t NComponents, typename MatMul, typename SourceViewMaker,
+          typename TargetViewMaker>
+void applyMatMul(const MatMul& matMul, const SourceViewMaker& makeSourceView,
+                 const TargetViewMaker& makeTargetView) {
+  constexpr auto componentIndices = std::make_index_sequence<NComponents>{};
+  const auto sourceViews = makeViewArray(makeSourceView, componentIndices);
+  auto targetViews = makeViewArray(makeTargetView, componentIndices);
+  matMul.apply(sourceViews, targetViews);
+}
+
+// Returns a strided view of one component of a packed (rank 2 or 3) vector
+// field view.
+template <typename View>
+auto sliceComponent(View& view, std::size_t component) {
+  const auto index = static_cast<idx_t>(component);
+  if constexpr (std::decay_t<View>::rank() == 2) {
+    return view.slice(array::Range::all(), index);
+  } else {
+    return view.slice(array::Range::all(), array::Range::all(), index);
+  }
+}
+
+// Calls function(makeView), where makeView(c) returns a view of component c
+// with element type ViewValue and rank ComponentRank, sliced from a packed
+// field or made from a component field.
+template <typename ViewValue, int ComponentRank, typename Fields,
+          typename Function>
+void withComponentViews(Fields& vectorFields, const Function& function) {
+  if (vectorFields.packed) {
+    auto packedView = array::make_view<ViewValue, ComponentRank + 1>(
+        vectorFields.fields.front());
+    function([&](std::size_t component) {
+      return sliceComponent(packedView, component);
+    });
+  } else {
+    function([&](std::size_t component) {
+      return array::make_view<ViewValue, ComponentRank>(
+          vectorFields.fields[component]);
+    });
+  }
+}
+
+template <typename Value, int ComponentRank, typename MatMul>
+void applyVectorMatMul(const VectorFields& sourceFields,
+                       VectorFields& targetFields, const MatMul& matMul) {
+  withComponentViews<const Value, ComponentRank>(
+      sourceFields, [&](const auto& makeSourceView) {
+        withComponentViews<Value, ComponentRank>(
+            targetFields, [&](const auto& makeTargetView) {
+              if (componentCount(sourceFields) == 2) {
+                applyMatMul<2>(matMul, makeSourceView, makeTargetView);
+              } else {
+                applyMatMul<3>(matMul, makeSourceView, makeTargetView);
+              }
+            });
+      });
+}
+
+template <typename Value, typename MatMul>
+void applyVectorMatMul(const VectorFields& sourceFields,
+                       VectorFields& targetFields, const MatMul& matMul) {
+  switch (componentShape(sourceFields).size()) {
+    case 1:
+      return applyVectorMatMul<Value, 1>(sourceFields, targetFields, matMul);
+    case 2:
+      return applyVectorMatMul<Value, 2>(sourceFields, targetFields, matMul);
+    default:
+      ATLAS_THROW_EXCEPTION(
+          "Error: vector components must have rank 1 or 2 (rank 2 or 3 for "
+          "packed vector fields).");
+  }
+}
+
+}  // namespace
+
 
 using namespace detail;
 
@@ -118,10 +382,13 @@ void SphericalVector::do_setup(const FunctionSpace& source,
 
   complexWeights_ = ComplexMatrix(nRows, nCols, complexTriplets);
   realWeights_ = RealMatrix(nRows, nCols, realTriplets);
+  sourcePoleHaloSigns_ = poleHaloSigns(source_, nCols);
 
   if (adjoint_) {
     complexWeightsAdjoint_ = complexWeights_.adjoint();
     realWeightsAdjoint_ = realWeights_.adjoint();
+    adjointNonEmptyRows_ =
+        WeightsMatMulAdjoint::nonEmptyRows(complexWeightsAdjoint_);
   }
 }
 
@@ -131,36 +398,32 @@ void SphericalVector::do_execute(const FieldSet& sourceFieldSet,
                                  FieldSet& targetFieldSet,
                                  Metadata& metadata) const {
   ATLAS_TRACE("atlas::interpolation::method::SphericalVector::do_execute()");
-  ATLAS_ASSERT(sourceFieldSet.size() == targetFieldSet.size());
 
-  const auto packedSourceFieldSet = util::pack_vector_fields(sourceFieldSet);
-  auto packedTargetFieldSet = util::pack_vector_fields(targetFieldSet);
-
-  for (auto i = 0; i < packedSourceFieldSet.size(); ++i) {
-    do_execute(packedSourceFieldSet[i], packedTargetFieldSet[i], metadata);
-  }
-
-  util::unpack_vector_fields(packedTargetFieldSet, targetFieldSet);
+  const auto sourceGroups = groupFields(sourceFieldSet);
+  auto targetGroups = groupFields(targetFieldSet);
+  forEachGroupPair(
+      sourceGroups, targetGroups,
+      [&](const VectorFields& sourceFields, VectorFields& targetFields) {
+        execute_vector(sourceFields, targetFields);
+      },
+      [&](const Field& sourceField, Field& targetField) {
+        do_execute(sourceField, targetField, metadata);
+      });
 }
 
 void SphericalVector::do_execute(const Field& sourceField, Field& targetField,
                                  Metadata&) const {
   ATLAS_TRACE("atlas::interpolation::method::SphericalVector::do_execute()");
 
-  const auto fieldType = sourceField.metadata().getString("type", "");
-  if (fieldType != "vector") {
+  if (!isPackedVector(sourceField)) {
     auto metadata = Metadata();
     Method::do_execute(sourceField, targetField, metadata);
     return;
   }
 
-  haloExchange(sourceField);
-
-  if (complexWeights_.nonZeros() > 0) {
-      Method::check_compatibility(sourceField, targetField, matrix());
-      interpolate_vector_field(sourceField, targetField, WeightsMatMul(complexWeights_, realWeights_));
-  }
-  targetField.set_dirty();
+  const auto sourceFields = VectorFields{{sourceField}, true};
+  auto targetFields = VectorFields{{targetField}, true};
+  execute_vector(sourceFields, targetFields);
 }
 
 void SphericalVector::do_execute_adjoint(FieldSet& sourceFieldSet,
@@ -168,79 +431,106 @@ void SphericalVector::do_execute_adjoint(FieldSet& sourceFieldSet,
                                          Metadata& metadata) const {
   ATLAS_TRACE(
       "atlas::interpolation::method::SphericalVector::do_execute_adjoint()");
-  ATLAS_ASSERT(sourceFieldSet.size() == targetFieldSet.size());
 
-  auto packedSourceFieldSet = util::pack_vector_fields(sourceFieldSet);
-  const auto packedTargetFieldSet = util::pack_vector_fields(targetFieldSet);
-
-  for (auto i = 0; i < packedSourceFieldSet.size(); ++i) {
-    do_execute_adjoint(packedSourceFieldSet[i], packedTargetFieldSet[i],
-                       metadata);
-  }
-
-  util::unpack_vector_fields(packedSourceFieldSet, sourceFieldSet);
+  auto sourceGroups = groupFields(sourceFieldSet);
+  auto targetGroups = groupFields(targetFieldSet);
+  forEachGroupPair(
+      sourceGroups, targetGroups,
+      [&](VectorFields& sourceFields, const VectorFields& targetFields) {
+        execute_adjoint_vector(sourceFields, targetFields);
+      },
+      [&](Field& sourceField, const Field& targetField) {
+        do_execute_adjoint(sourceField, targetField, metadata);
+      });
 }
 
 void SphericalVector::do_execute_adjoint(Field& sourceField,
                                          const Field& targetField,
-                                         Metadata& metadata) const {
+                                         Metadata&) const {
   ATLAS_TRACE(
       "atlas::interpolation::method::SphericalVector::do_execute_adjoint()");
 
-  const auto fieldType = sourceField.metadata().getString("type", "");
-  if (fieldType != "vector") {
+  if (!isPackedVector(sourceField)) {
     auto metadata = Metadata();
     Method::do_execute_adjoint(sourceField, targetField, metadata);
     return;
   }
 
+  auto sourceFields = VectorFields{{sourceField}, true};
+  const auto targetFields = VectorFields{{targetField}, true};
+  execute_adjoint_vector(sourceFields, targetFields);
+}
+
+const std::vector<Real>* SphericalVector::component_source_signs(
+    const VectorFields& sourceFields) const {
+  // Packed fields receive the pole-halo sign change from the function space's
+  // vector halo exchange. Component fields are exchanged as scalars, so the
+  // sign change is applied to the weights instead.
+  return sourceFields.packed || sourcePoleHaloSigns_.empty()
+             ? nullptr
+             : &sourcePoleHaloSigns_;
+}
+
+void SphericalVector::execute_vector(const VectorFields& sourceFields,
+                                     VectorFields& targetFields) const {
+  ATLAS_TRACE(
+      "atlas::interpolation::method::SphericalVector::execute_vector()");
+
+  for (const auto& sourceField : sourceFields.fields) {
+    haloExchange(sourceField);
+  }
+
+  if (complexWeights_.nonZeros() > 0) {
+    checkVectorFields(sourceFields, targetFields, complexWeights_.rows(),
+                      complexWeights_.cols());
+    interpolate_vector(sourceFields, targetFields,
+                       WeightsMatMul(complexWeights_, realWeights_,
+                                     component_source_signs(sourceFields)));
+  }
+  for (auto& targetField : targetFields.fields) {
+    targetField.set_dirty();
+  }
+}
+
+void SphericalVector::execute_adjoint_vector(
+    VectorFields& sourceFields, const VectorFields& targetFields) const {
+  ATLAS_TRACE(
+      "atlas::interpolation::method::SphericalVector::"
+      "execute_adjoint_vector()");
+
   ATLAS_ASSERT(adjoint_, "\"adjoint\" needs to be set to \"true\" in Config.");
   if (complexWeightsAdjoint_.nonZeros() > 0) {
-      Method::check_compatibility(sourceField, targetField, matrix());
-      interpolate_vector_field(targetField, sourceField,
-                               WeightsMatMulAdjoint(complexWeightsAdjoint_, realWeightsAdjoint_));
+    checkVectorFields(sourceFields, targetFields,
+                      complexWeightsAdjoint_.cols(),
+                      complexWeightsAdjoint_.rows());
+    interpolate_vector(
+        targetFields, sourceFields,
+        WeightsMatMulAdjoint(complexWeightsAdjoint_, realWeightsAdjoint_,
+                             adjointNonEmptyRows_, nullptr,
+                             component_source_signs(sourceFields)));
   }
-  sourceField.set_dirty();
-  adjointHaloExchange(sourceField);
+  for (auto& sourceField : sourceFields.fields) {
+    sourceField.set_dirty();
+    adjointHaloExchange(sourceField);
+  }
 }
 
 template <typename MatMul>
-void SphericalVector::interpolate_vector_field(const Field& sourceField,
-                                               Field& targetField,
-                                               const MatMul& matMul) {
-  const auto sourceViewVariant = array::make_view_variant(sourceField);
-
-  const auto sourceViewVisitor = [&](auto sourceView) {
-    if constexpr (array::is_rank<2, 3>(sourceView) &&
-                  array::is_non_const_value_type<float, double>(sourceView)) {
-      using SourceView = std::decay_t<decltype(sourceView)>;
-      using Value = typename SourceView::non_const_value_type;
-      constexpr auto Rank = SourceView::rank();
-      auto targetView = array::make_view<Value, Rank>(targetField);
-
-      switch (sourceField.variables()) {
-        case 2:
-          return matMul.apply(sourceView, targetView, twoVector);
-        case 3:
-          return matMul.apply(sourceView, targetView, threeVector);
-        default:
-          ATLAS_THROW_EXCEPTION("Error: no support for " +
-                                std::to_string(sourceField.variables()) +
-                                " variable vector fields.\n" +
-                                " Number of variables must be 2 or 3.");
-      }
-
-    } else {
-      ATLAS_THROW_EXCEPTION(
-          "Error: no support for rank = " + std::to_string(sourceField.rank()) +
-          " and value type = " + sourceField.datatype().str() + ".\n" +
-          "Vector field must have rank 2 or 3 with value type "
-          "float or double");
-    }
-  };
-
-  std::visit(sourceViewVisitor, sourceViewVariant);
-};
+void SphericalVector::interpolate_vector(const VectorFields& sourceFields,
+                                         VectorFields& targetFields,
+                                         const MatMul& matMul) {
+  const auto datatype = sourceFields.fields.front().datatype();
+  if (datatype == array::DataType::kind<double>()) {
+    applyVectorMatMul<double>(sourceFields, targetFields, matMul);
+  } else if (datatype == array::DataType::kind<float>()) {
+    applyVectorMatMul<float>(sourceFields, targetFields, matMul);
+  } else {
+    ATLAS_THROW_EXCEPTION("Error: no support for value type = " +
+                          datatype.str() +
+                          ". Vector fields must have value type float or "
+                          "double.");
+  }
+}
 
 }  // namespace method
 }  // namespace interpolation

@@ -173,19 +173,33 @@ class ComplexMatrixMultiply {
       return;
     }
 
-    // Multiple levels: rows with one entry update the target directly. Other
-    // rows are accumulated in a per-thread buffer and written once, so the
-    // target components are not repeatedly read and written together. The
-    // order of operations is the same on both paths.
+    // Multiple levels. Separate component target arrays can conflict in the
+    // cache when written together, so rows with several entries are
+    // accumulated in a per-thread buffer and each component is written once.
+    // Packed (interleaved) targets share cache lines and are updated directly,
+    // as are rows with one entry. The order of operations is the same on all
+    // paths.
+    constexpr auto bufferRows =
+        std::is_same_v<TargetView, array::ArrayView<Value, Rank>>;
     constexpr auto lineSize = idx_t{64 / sizeof(Value)};
     const auto bufferSize =
-        (NComponents * nLevels + lineSize - 1) / lineSize * lineSize + lineSize;
+        bufferRows ? (NComponents * nLevels + lineSize - 1) / lineSize *
+                             lineSize +
+                         lineSize
+                   : idx_t{0};
     auto buffers = std::vector<Value>(bufferSize * atlas_omp_get_max_threads());
 
     forEachRow([&](int threadIndex) {
       auto* sums = buffers.data() + bufferSize * threadIndex;
       return [&, sums](Index rowIndex) {
-        if (hasSingleEntry(rowIndex)) {
+        if (!bufferRows || hasSingleEntry(rowIndex)) {
+          if constexpr (InitialiseTarget) {
+            for (auto& targetView : targetViews) {
+              for (auto level = idx_t{0}; level < nLevels; ++level) {
+                element(targetView, rowIndex, level) = Value{0};
+              }
+            }
+          }
           forEachEntry<threeVector>(
               rowIndex, [&](Index colIndex, Complex complexWeight,
                             Real realWeight) {
@@ -194,15 +208,14 @@ class ComplexMatrixMultiply {
                       complexWeight *
                       Complex(element(sourceViews[0], colIndex, level),
                               element(sourceViews[1], colIndex, level));
-                  auto& u = element(targetViews[0], rowIndex, level);
-                  auto& v = element(targetViews[1], rowIndex, level);
-                  u = (InitialiseTarget ? Value{0} : u) + targetVector.real();
-                  v = (InitialiseTarget ? Value{0} : v) + targetVector.imag();
+                  element(targetViews[0], rowIndex, level) +=
+                      targetVector.real();
+                  element(targetViews[1], rowIndex, level) +=
+                      targetVector.imag();
                 }
                 if constexpr (threeVector) {
                   for (auto level = idx_t{0}; level < nLevels; ++level) {
-                    auto& w = element(targetViews[2], rowIndex, level);
-                    w = (InitialiseTarget ? Value{0} : w) +
+                    element(targetViews[2], rowIndex, level) +=
                         realWeight * element(sourceViews[2], colIndex, level);
                   }
                 }
